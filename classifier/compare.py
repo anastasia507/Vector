@@ -1,68 +1,179 @@
-import os, sys, csv, re, random, collections
-from pathlib import Path
-out = Path(__file__).resolve().parent
-root = out
+﻿"""Сравнение классификаторов на одной выгрузке программ."""
 
-def read(p):
-    return list(csv.DictReader(p.open(encoding='utf-8-sig'), delimiter=';' if p.name != 'dry_run.csv' else ','))
-
-def save(p, rows):
-    with p.open('w', encoding='utf-8-sig', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter=';')
-        w.writeheader()
-        w.writerows(rows)
-pred = out / 'predictions.csv'
-lab = out / 'labels_compare.csv'
 import argparse
+import csv
+import os
+import random
+import re
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+PROGRAMS = BASE_DIR / "dry_run.csv"
+PREDICTIONS = BASE_DIR / "predictions.csv"
+LABELS = BASE_DIR / "labels_compare.csv"
+CATEGORY_SQL = BASE_DIR / "sql" / "002_categories.sql"
+
+SAMPLE_SIZE = 180
+SAMPLE_SEED = 42  # Повторяемая выборка для одной и той же выгрузки
+CPU_THREADS = 6
+METHODS = {
+    "rules": "Справочник",
+    "MiniLM": "MiniLM",
+    "hybrid": "MiniLM и справочник",
+}
+
+
+def read_csv(path, delimiter=";"):
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file, delimiter=delimiter))
+    if not rows:
+        raise ValueError(f"В файле {path.name} нет данных.")
+    return rows
+
+
+def write_csv(path, rows):
+    with path.open("w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]), delimiter=";")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def load_categories():
+    sql = CATEGORY_SQL.read_text(encoding="utf-8-sig")
+    pattern = r"SET description = '(.*?)'\s*WHERE name = '(.*?)'"
+    matches = re.findall(pattern, sql, re.S)
+    if len(matches) < 2 or len(matches) != len(re.findall(r"UPDATE\s+categories\b", sql, re.I)):
+        raise ValueError(f"Проверьте формат описаний в {CATEGORY_SQL.name}.")
+    return [(index, name, description) for index, (description, name) in enumerate(matches)]
+
+
+def compare(programs, categories):
+    # Для подсчёта метрик по готовым прогнозам модель не нужна.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    import torch
+    import classify_programs as classifier
+
+    torch.set_num_threads(CPU_THREADS)
+    model = classifier.SentenceTransformer(classifier.MODEL_NAME, local_files_only=True)
+    names = [name for _, name, _ in categories]
+    category_vectors = classifier.embed(model, classifier.category_texts(categories))
+    texts = [classifier.program_text(program) for program in programs]
+    similarities = classifier.embed(model, texts) @ category_vectors.T
+
+    results = []
+    for program, scores in zip(programs, similarities.tolist()):
+        prefix = program["code"].strip()[:2]
+        allowed = classifier.CODE_CATEGORIES.get(prefix, ())
+        probs = classifier.softmax(scores)
+        model_ids, model_status = classifier.decide(scores, probs)
+        hybrid_ids, hybrid_status = classifier.hybrid(prefix, scores, probs, names)
+        results.append({
+            "id": program["program_id"],
+            "code": program["code"],
+            "name": program["program_name"] or program["name"],
+            "rules": "|".join(allowed),
+            "MiniLM": "|".join(names[i] for i in model_ids),
+            "hybrid": "|".join(names[i] for i in hybrid_ids),
+            "model_status": model_status,
+            "status": hybrid_status,
+            "original": program["category_1"],
+            "score": round(probs[model_ids[0]], 4),
+        })
+    return results
+
+
+def create_sample(programs):
+    if LABELS.exists():
+        return
+    size = min(SAMPLE_SIZE, len(programs))
+    sample = random.Random(SAMPLE_SEED).sample(programs, size)
+    fields = ("program_id", "code", "name", "program_name", "institute")
+    rows = []
+    for program in sample:
+        row = {field: program[field] for field in fields}
+        row["categories"] = ""
+        rows.append(row)
+    write_csv(LABELS, rows)
+
+
+def report(results):
+    for method, title in METHODS.items():
+        one = sum(bool(row[method]) and "|" not in row[method] for row in results)
+        several = sum("|" in row[method] for row in results)
+        review = "—"
+        if method != "rules":
+            field = "model_status" if method == "MiniLM" else "status"
+            review = sum(row[field] == "needs_review" for row in results)
+        print(f"{title}: одна категория — {one}, несколько — {several}, на проверку — {review}")
+    changed = sum(row["MiniLM"].split("|")[0] != row["hybrid"].split("|")[0] for row in results)
+    print(f"Изменилась основная категория у {changed} программ.")
+
+
+def category_set(text):
+    return {name.strip() for name in text.split("|") if name.strip()}
+
+
+def load_labels(categories):
+    predictions = {row["id"]: row for row in read_csv(PREDICTIONS)}
+    valid_names = {name for _, name, _ in categories}
+    items = []
+    for row in read_csv(LABELS):
+        truth = category_set(row["categories"])
+        if not truth:
+            continue
+        program_id = row["program_id"]
+        if program_id not in predictions:
+            raise ValueError(f"В прогнозах нет программы с ID {program_id}.")
+        unknown = truth - valid_names
+        if unknown:
+            raise ValueError(f"Программа {program_id}: неизвестные категории {sorted(unknown)}")
+        items.append((predictions[program_id], truth))
+    if not items:
+        raise ValueError(f"Заполните столбец categories в {LABELS.name}.")
+    return items
+
+
+def score(items):
+    print(f"Размечено программ: {len(items)}")
+    for method, title in METHODS.items():
+        correct = predicted_count = expected_count = exact = covered = 0
+        for row, truth in items:
+            predicted = category_set(row[method])
+            correct += len(predicted & truth)
+            predicted_count += len(predicted)
+            expected_count += len(truth)
+            exact += predicted == truth
+            covered += bool(predicted)
+
+        precision = correct / predicted_count if predicted_count else 0
+        recall = correct / expected_count
+        f1 = 2 * correct / (predicted_count + expected_count)
+        print(f"{title}: охват {covered / len(items):.2%}, точное совпадение {exact / len(items):.2%}")
+        print(f"  Микроусреднение: Precision {precision:.2%}, Recall {recall:.2%}, F1 {f1:.2%}")
+
 
 def main():
-    parser = argparse.ArgumentParser(description='Сравнение справочника, MiniLM и гибридной классификации')
-    parser.add_argument('--score', action='store_true', help='Оценить методы по labels_compare.csv')
-    if not parser.parse_args().score:
-        os.environ['HF_HUB_OFFLINE'] = '1'
-        import classify_programs as c
-        import torch
-        torch.set_num_threads(6)
-        rows = read(root / 'dry_run.csv')
-        cats = [(i, n, d) for i, (d, n) in enumerate(re.findall("SET description = '(.*?)'\\s*WHERE name = '(.*?)'", (root / 'sql/002_categories.sql').read_text(encoding='utf-8-sig'), re.S))]
-        assert len(cats) == 11, len(cats)
-        names = [n for _, n, _ in cats]
-        model = c.SentenceTransformer(c.MODEL_NAME, local_files_only=True)
-        mat = c.embed(model, c.category_texts(cats))
-        sim = c.embed(model, [c.program_text(r) for r in rows]) @ mat.T
-        result = []
-        for r, v in zip(rows, sim.tolist()):
-            pre = r['code'][:2]
-            allowed = c.CODE_CATEGORIES.get(pre, ())
-            probs = c.softmax(v)
-            m, ms = c.decide(v, probs)
-            h, hs = c.hybrid(pre, v, probs, names)
-            result.append(dict(id=r['program_id'], code=r['code'], name=r['program_name'] or r['name'], rules='|'.join(allowed), MiniLM='|'.join((names[i] for i in m)), hybrid='|'.join((names[i] for i in h)), model_status=ms, status=hs, original=r['category_1'], score=round(probs[m[0]], 4)))
-        save(pred, result)
-        if not lab.exists():
-            save(lab, [dict(**{k: r[k] for k in ['program_id', 'code', 'name', 'program_name', 'institute']}, categories='') for r in random.Random(42).sample(rows, min(180, len(rows)))])
-        for key, field in [('rules', None), ('MiniLM', 'model_status'), ('hybrid', 'status')]:
-            counts = collections.Counter((len(x[key].split('|')) if x[key] else 0 for x in result))
-            review = sum((x[field] == 'needs_review' for x in result)) if field else '-'
-            print(key, 'одна категория', counts[1], 'несколько', sum((v for k, v in counts.items() if k > 1)), 'на проверку', review)
-        print('Изменена первая категория:', sum((x['MiniLM'].split('|')[0] != x['hybrid'].split('|')[0] for x in result)))
-    else:
-        data = {r['id']: r for r in read(pred)}
-        labels = [(data[r['program_id']], set(r['categories'].strip().split('|'))) for r in read(lab) if r['categories'].strip()]
-        if not labels:
-            sys.exit('No labels')
-        vocab = set(re.findall("WHERE name = '(.*?)'", (root / 'sql/002_categories.sql').read_text(encoding='utf-8-sig')))
-        assert all((y <= vocab for _, y in labels)), 'Unknown category'
-        for key in ['rules', 'MiniLM', 'hybrid']:
-            tp = fp = fn = ok = covered = 0
-            for r, y in labels:
-                x = set(r[key].split('|')) - {''}
-                tp += len(x & y)
-                fp += len(x - y)
-                fn += len(y - x)
-                ok += x == y
-                covered += bool(x)
-            print(key, 'N', len(labels), 'coverage', covered / len(labels), 'exact', ok / len(labels), 'micro P R F1', tp / max(1, tp + fp), tp / (tp + fn), 2 * tp / (2 * tp + fp + fn))
+    parser = argparse.ArgumentParser(description="Сравнение методов классификации")
+    parser.add_argument("--score", action="store_true", help="Оценить методы по labels_compare.csv")
+    args = parser.parse_args()
+    try:
+        categories = load_categories()
+        if args.score:
+            score(load_labels(categories))
+            return
+        programs = read_csv(PROGRAMS, delimiter=",")
+        results = compare(programs, categories)
+        write_csv(PREDICTIONS, results)
+        create_sample(programs)
+        report(results)
+    except FileNotFoundError as error:
+        parser.error(f"Файл не найден: {error.filename}")
+    except KeyError as error:
+        parser.error(f"Проверьте столбец {error} и разделитель CSV.")
+    except ValueError as error:
+        parser.error(str(error))
+
 
 if __name__ == "__main__":
     main()
+
