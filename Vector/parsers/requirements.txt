@@ -1,0 +1,12 @@
+requests
+beautifulsoup4
+pandas
+lxml
+pdfplumber
+psycopg2-binary
+psycopg[binary]
+python-dotenv
+playwright
+certifi
+pymupdf
+schedule
