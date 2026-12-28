@@ -1,0 +1,51 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+.pgpass
+pgpass.conf
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Reports, annotations and database backups
+dry_run*.csv
+review*.csv
+labels*.csv
+predictions*.csv
+*.dump
+*.backup
+*.sql.gz
+*.sqlite*
+*.log
+
+# Local model cache
+.cache/
+*.safetensors
